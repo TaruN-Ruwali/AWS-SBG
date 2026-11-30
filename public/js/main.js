@@ -188,7 +188,12 @@ document.addEventListener('DOMContentLoaded', () => {
       img.classList.add('broken');
       const placeholder = document.createElement('div');
       placeholder.className = 'photo-placeholder';
-      placeholder.innerHTML = `<span class="cam"></span><span>${img.dataset.fallback}</span>`;
+      const cam = document.createElement('span');
+      cam.className = 'cam';
+      const text = document.createElement('span');
+      text.textContent = img.dataset.fallback || '';
+      placeholder.appendChild(cam);
+      placeholder.appendChild(text);
       img.parentElement.appendChild(placeholder);
     });
   });

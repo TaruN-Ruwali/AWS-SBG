@@ -4,41 +4,17 @@ Official website for the **AWS Student Builder Group (SBG)** at Graphic Era Hill
 
 ---
 
-## 🏆 Vibeathon 2026 Live Leaderboard
+## 🚀 Overview
 
-A comprehensive evaluation and live ranking leaderboard for the **AWS SBG Vibeathon**.
+Graphic Era Hill University's premier student community powered by AWS. We build real projects across Cloud, AI, Full Stack, DevOps, and Open Source — turning students into engineers who ship.
 
-### Evaluation Structure
-- **40 Competing Teams** (Team 01 to Team 40)
-- **3 Evaluation Rounds** (50 marks each • Max 150 marks total):
-  - **Round 1 (50 Marks)**: Problem Ideation & Prompt Architecture
-  - **Round 2 (50 Marks)**: AWS Cloud Services & Prototype Implementation
-  - **Round 3 (50 Marks)**: Live Demo, UI Polish & Prompt Economy
-- **Prompt Metrics & Efficiency**:
-  - Prompts logged per round (R1 Prompts, R2 Prompts, R3 Prompts)
-  - Total prompt count & Prompt Efficiency Index (`Marks / Prompts`)
-- **40-Prompt Cap & Ranking Hierarchy**:
-  - **Prompt Limit Rule**: Teams with **40 or fewer prompts (≤ 40)** are ranked **strictly above** any team that exceeds 40 prompts (> 40).
-  - **Points Rule**: Within each tier, teams with higher total scores rank higher.
-  - **Tie-Breaking Rule**: In case of identical total scores, the team with **fewer prompts used** is awarded the higher rank.
-
----
-
-## 🚀 Features & Controls
-
-1. **Top 3 Podium**: Olympic-style Hall of Fame showcasing 1st place (👑 Gold), 2nd place (🥈 Silver), and 3rd place (🥉 Bronze).
-2. **Evaluator Quick-Edit Mode**: Toggle inline editing on the table to adjust round marks and prompt counts directly in cells with instant recalculation.
-3. **Scorecard Modal**: Click **✏️ Evaluate** on any team row to open sliders (0–50), prompt fields, evaluator notes, and live preview.
-4. **Search & Filters**:
-   - Live search by team number, name, project, or member
-   - Filter pills: All 40 Teams, Top 10, Round 1 Top, Round 2 Top, Round 3 Top, High Efficiency
-   - Sort dropdown: Overall Rank, Fewest Prompts, Most Prompts, Round 1–3, Team Number
-5. **CSV Export & Import**:
-   - Download the full leaderboard spreadsheet with one click
-   - Upload an updated CSV to batch-update all 40 teams
-6. **Data Persistence**:
-   - Automatically saves to `data/leaderboard.json` via backend API (`server.js`)
-   - Also automatically caches in browser `localStorage` as offline fallback (works even when opening `public/leaderboard.html` directly!)
+### Features
+- **Interactive Portal**: Highlights core domains (Cloud Computing, Full Stack & DevOps, AI/ML, Open Source).
+- **Events & Workshops**: Comprehensive schedule and archive of community hackathons, bootcamps, and certification study jams.
+- **Team Showcase**: Core leadership team profiles with dynamic interactive flip cards.
+- **Gallery**: Visual memories of past community events, bootcamps, and meetups with lightbox previews.
+- **Community Blog**: Student tech articles and cloud architecture walkthroughs.
+- **Contact & Inquiries**: Direct contact channel with community leaders and mentors.
 
 ---
 
@@ -55,5 +31,4 @@ npm run dev
 
 # 3. Open in browser:
 # http://localhost:3000
-# http://localhost:3000/leaderboard.html
 ```

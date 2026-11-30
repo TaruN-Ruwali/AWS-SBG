@@ -1,18 +1,139 @@
 const express = require('express');
 const path = require('path');
-const fs = require('fs');
 const os = require('os');
 const app = express();
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(express.static(path.join(__dirname, 'public')));
+// Disable x-powered-by header to prevent fingerprinting (SEC-05)
+app.disable('x-powered-by');
 
-// Path to persistent leaderboard data file
-const DATA_DIR = path.join(__dirname, 'data');
-const LEADERBOARD_FILE = path.join(DATA_DIR, 'leaderboard.json');
+// Security Headers Middleware (SEC-03, SEC-05)
+app.use((req, res, next) => {
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';"
+  );
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  next();
+});
 
-// Helper to get local Wi-Fi / LAN IP address for other devices
+// Enforce body size limits to prevent DoS (SEC-06)
+app.use(express.json({ limit: '10kb' }));
+app.use(express.urlencoded({ extended: true, limit: '10kb' }));
+
+// Serve static assets from public/
+app.use(express.static(path.join(__dirname, 'public'), {
+  dotfiles: 'ignore',
+  index: 'index.html',
+  maxAge: '1d'
+}));
+
+// Rate limiter for contact API (SEC-02: max 5 requests per 15 minutes per IP)
+const contactRateLimits = new Map();
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const MAX_REQUESTS_PER_WINDOW = 5;
+
+// Periodically purge stale IP entries
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, timestamps] of contactRateLimits.entries()) {
+    const valid = timestamps.filter(t => now - t < RATE_LIMIT_WINDOW_MS);
+    if (valid.length === 0) {
+      contactRateLimits.delete(ip);
+    } else {
+      contactRateLimits.set(ip, valid);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
+function rateLimitContact(req, res, next) {
+  const clientIp = req.ip || req.connection.remoteAddress || 'unknown';
+  const now = Date.now();
+  const timestamps = contactRateLimits.get(clientIp) || [];
+  const recent = timestamps.filter(t => now - t < RATE_LIMIT_WINDOW_MS);
+
+  if (recent.length >= MAX_REQUESTS_PER_WINDOW) {
+    const oldest = recent[0];
+    const retryAfterSeconds = Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000);
+    res.setHeader('Retry-After', retryAfterSeconds);
+    return res.status(429).json({
+      ok: false,
+      error: `Too many submissions. Please wait ${retryAfterSeconds} seconds before trying again.`
+    });
+  }
+
+  recent.push(now);
+  contactRateLimits.set(clientIp, recent);
+  next();
+}
+
+// Mask email for PII safety in logs (SEC-07)
+function maskEmail(email) {
+  const parts = email.split('@');
+  if (parts.length !== 2) return '***';
+  const name = parts[0];
+  const domain = parts[1];
+  const maskedName = name.length > 2 ? `${name[0]}***${name[name.length - 1]}` : `${name[0]}***`;
+  return `${maskedName}@${domain}`;
+}
+
+// Contact form endpoint with strict input validation, rate limiting, and safe logging (SEC-02, SEC-06, SEC-07)
+app.post('/api/contact', rateLimitContact, (req, res) => {
+  const { name, email, subject, message } = req.body;
+
+  // Type & existence checks
+  if (typeof name !== 'string' || typeof email !== 'string' || typeof message !== 'string') {
+    return res.status(400).json({ ok: false, error: 'Invalid payload format: name, email, and message must be strings.' });
+  }
+
+  const trimmedName = name.trim();
+  const trimmedEmail = email.trim().toLowerCase();
+  const trimmedSubject = typeof subject === 'string' ? subject.trim() : '';
+  const trimmedMessage = message.trim();
+
+  // Length constraints
+  if (trimmedName.length < 1 || trimmedName.length > 100) {
+    return res.status(400).json({ ok: false, error: 'Name must be between 1 and 100 characters.' });
+  }
+
+  const emailRegex = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+  if (trimmedEmail.length < 3 || trimmedEmail.length > 254 || !emailRegex.test(trimmedEmail)) {
+    return res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+  }
+
+  if (trimmedSubject.length > 200) {
+    return res.status(400).json({ ok: false, error: 'Subject cannot exceed 200 characters.' });
+  }
+
+  if (trimmedMessage.length < 1 || trimmedMessage.length > 5000) {
+    return res.status(400).json({ ok: false, error: 'Message must be between 1 and 5000 characters.' });
+  }
+
+  // Safe logging with CRLF stripping and email masking (SEC-07)
+  const safeLog = {
+    name: trimmedName.replace(/[\r\n]/g, '').slice(0, 50),
+    email: maskEmail(trimmedEmail.replace(/[\r\n]/g, '')),
+    subjectLength: trimmedSubject.length,
+    messageLength: trimmedMessage.length,
+    receivedAt: new Date().toISOString()
+  };
+  console.log('[Audit] New verified contact submission:', safeLog);
+
+  return res.json({ ok: true, message: 'Message received! We typically respond within 1-2 business days.' });
+});
+
+// Centralized error handler to prevent stack disclosure
+app.use((err, req, res, next) => {
+  console.error('[Error]', err.message || err);
+  if (res.headersSent) return next(err);
+  res.status(err.status || 500).json({ ok: false, error: 'An unexpected server error occurred.' });
+});
+
+// Helper to get local Wi-Fi / LAN IP address
 function getLocalIp() {
   const interfaces = os.networkInterfaces();
   for (const name of Object.keys(interfaces)) {
@@ -25,282 +146,17 @@ function getLocalIp() {
   return 'localhost';
 }
 
-// Realtime Server-Sent Events (SSE) clients for instant sync across all devices
-let sseClients = [];
-
-function broadcastLeaderboardUpdate() {
-  try {
-    const rawTeams = readLeaderboardFile();
-    const result = computeLeaderboard(rawTeams);
-    const payload = JSON.stringify({ type: 'update', ...result });
-    sseClients.forEach(client => {
-      try {
-        client.write(`data: ${payload}\n\n`);
-      } catch (e) {
-        // Ignore disconnected client
-      }
-    });
-  } catch (err) {
-    console.error('Error broadcasting realtime update:', err);
-  }
-}
-
-// Helper to compute total scores, prompts, efficiency and sort ranks
-function computeLeaderboard(teams) {
-  const processed = teams.map((team, idx) => {
-    const r1Score = Math.min(50, Math.max(0, parseFloat(team.round1?.score) || 0));
-    const r1Prompts = Math.max(0, parseInt(team.round1?.prompts, 10) || 0);
-
-    const r2Score = Math.min(50, Math.max(0, parseFloat(team.round2?.score) || 0));
-    const r2Prompts = Math.max(0, parseInt(team.round2?.prompts, 10) || 0);
-
-    const r3Score = Math.min(50, Math.max(0, parseFloat(team.round3?.score) || 0));
-    const r3Prompts = Math.max(0, parseInt(team.round3?.prompts, 10) || 0);
-
-    const totalScore = Math.round((r1Score + r2Score + r3Score) * 10) / 10;
-    const totalPrompts = r1Prompts + r2Prompts + r3Prompts;
-    const efficiency = totalPrompts > 0 ? (totalScore / totalPrompts).toFixed(2) : '0.00';
-
-    return {
-      id: team.id || idx + 1,
-      teamNumber: team.teamNumber || `Team ${String(team.id || idx + 1).padStart(2, '0')}`,
-      name: team.name || `Team ${team.id || idx + 1}`,
-      project: team.project || 'AI Cloud Project',
-      members: team.members || '3 Members',
-      round1: {
-        score: r1Score,
-        prompts: r1Prompts,
-        notes: team.round1?.notes || ''
-      },
-      round2: {
-        score: r2Score,
-        prompts: r2Prompts,
-        notes: team.round2?.notes || ''
-      },
-      round3: {
-        score: r3Score,
-        prompts: r3Prompts,
-        notes: team.round3?.notes || ''
-      },
-      totalScore,
-      totalPrompts,
-      efficiency: parseFloat(efficiency),
-      updatedAt: team.updatedAt || new Date().toISOString()
-    };
-  });
-
-  // Sort:
-  // 1. Teams with <= 40 prompts rank ABOVE teams with > 40 prompts
-  // 2. Total Score desc
-  // 3. Total Prompts asc (efficiency tie breaker)
-  // 4. R3, R2, R1 desc
-  processed.sort((a, b) => {
-    const aExceeded = a.totalPrompts > 40;
-    const bExceeded = b.totalPrompts > 40;
-    if (aExceeded !== bExceeded) return aExceeded ? 1 : -1;
-
-    if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
-    if (a.totalPrompts !== b.totalPrompts) return a.totalPrompts - b.totalPrompts;
-    if (b.round3.score !== a.round3.score) return b.round3.score - a.round3.score;
-    if (b.round2.score !== a.round2.score) return b.round2.score - a.round2.score;
-    return b.round1.score - a.round1.score;
-  });
-
-  // Assign ranks
-  processed.forEach((t, i) => {
-    t.rank = i + 1;
-  });
-
-  // Calculate statistics
-  const totalTeams = processed.length;
-  const evaluatedTeams = processed.filter(t => t.totalScore > 0).length;
-  const totalScoreSum = processed.reduce((acc, t) => acc + t.totalScore, 0);
-  const avgScore = evaluatedTeams > 0 ? (totalScoreSum / evaluatedTeams).toFixed(1) : '0.0';
-  const highestScore = processed.length > 0 ? processed[0].totalScore : 0;
-  const totalPromptsSum = processed.reduce((acc, t) => acc + t.totalPrompts, 0);
-
-  return {
-    teams: processed,
-    stats: {
-      totalTeams,
-      evaluatedTeams,
-      avgScore: parseFloat(avgScore),
-      highestScore,
-      totalPrompts: totalPromptsSum
-    }
-  };
-}
-
-// Helper to read leaderboard from file
-function readLeaderboardFile() {
-  if (!fs.existsSync(LEADERBOARD_FILE)) {
-    // Generate default teams if file doesn't exist
-    require('./data/generate_teams.js');
-  }
-  const raw = fs.readFileSync(LEADERBOARD_FILE, 'utf-8');
-  return JSON.parse(raw);
-}
-
-// Helper to write leaderboard to file
-function writeLeaderboardFile(data) {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(data, null, 2), 'utf-8');
-}
-
-// GET /api/leaderboard — returns evaluated leaderboard with ranks and stats
-app.get('/api/leaderboard', (req, res) => {
-  try {
-    const rawTeams = readLeaderboardFile();
-    const result = computeLeaderboard(rawTeams);
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    console.error('Error reading leaderboard:', err);
-    res.status(500).json({ ok: false, error: 'Failed to read leaderboard data.' });
-  }
-});
-
-// GET /api/leaderboard/stream — Server-Sent Events (SSE) for instant realtime sync
-app.get('/api/leaderboard/stream', (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  if (res.flushHeaders) res.flushHeaders();
-
-  // Send current state immediately on connection
-  try {
-    const rawTeams = readLeaderboardFile();
-    const result = computeLeaderboard(rawTeams);
-    res.write(`data: ${JSON.stringify({ type: 'init', ...result })}\n\n`);
-  } catch (err) {
-    console.error('Error sending initial SSE:', err);
-  }
-
-  sseClients.push(res);
-
-  req.on('close', () => {
-    sseClients = sseClients.filter(c => c !== res);
-  });
-});
-
-// POST /api/leaderboard — update teams or single team
-app.post('/api/leaderboard', (req, res) => {
-  try {
-    let currentTeams = readLeaderboardFile();
-
-    if (Array.isArray(req.body.teams)) {
-      // Full batch update (e.g. from table edit or CSV import)
-      currentTeams = req.body.teams;
-    } else if (req.body.teamId !== undefined) {
-      // Single team update
-      const targetId = parseInt(req.body.teamId, 10);
-      const teamIdx = currentTeams.findIndex(t => t.id === targetId);
-      if (teamIdx === -1) {
-        return res.status(404).json({ ok: false, error: `Team with ID ${targetId} not found.` });
-      }
-
-      const team = currentTeams[teamIdx];
-      if (req.body.name) team.name = req.body.name;
-      if (req.body.project) team.project = req.body.project;
-      if (req.body.members) team.members = req.body.members;
-
-      if (req.body.round1) {
-        team.round1 = {
-          score: Math.min(50, Math.max(0, parseFloat(req.body.round1.score) || 0)),
-          prompts: Math.max(0, parseInt(req.body.round1.prompts, 10) || 0),
-          notes: req.body.round1.notes !== undefined ? req.body.round1.notes : (team.round1?.notes || '')
-        };
-      }
-      if (req.body.round2) {
-        team.round2 = {
-          score: Math.min(50, Math.max(0, parseFloat(req.body.round2.score) || 0)),
-          prompts: Math.max(0, parseInt(req.body.round2.prompts, 10) || 0),
-          notes: req.body.round2.notes !== undefined ? req.body.round2.notes : (team.round2?.notes || '')
-        };
-      }
-      if (req.body.round3) {
-        team.round3 = {
-          score: Math.min(50, Math.max(0, parseFloat(req.body.round3.score) || 0)),
-          prompts: Math.max(0, parseInt(req.body.round3.prompts, 10) || 0),
-          notes: req.body.round3.notes !== undefined ? req.body.round3.notes : (team.round3?.notes || '')
-        };
-      }
-
-      team.updatedAt = new Date().toISOString();
-      currentTeams[teamIdx] = team;
-    } else {
-      return res.status(400).json({ ok: false, error: 'Provide teams array or teamId with round updates.' });
-    }
-
-    // Save to disk
-    writeLeaderboardFile(currentTeams);
-    broadcastLeaderboardUpdate();
-    const result = computeLeaderboard(currentTeams);
-    res.json({ ok: true, message: 'Leaderboard updated successfully!', ...result });
-  } catch (err) {
-    console.error('Error updating leaderboard:', err);
-    res.status(500).json({ ok: false, error: 'Failed to update leaderboard data.' });
-  }
-});
-
-// POST /api/leaderboard/reset — reset all scores and prompts to 0
-app.post('/api/leaderboard/reset', (req, res) => {
-  try {
-    const currentTeams = readLeaderboardFile();
-    const resetTeams = currentTeams.map(t => ({
-      ...t,
-      round1: { score: 0, prompts: 0, notes: '' },
-      round2: { score: 0, prompts: 0, notes: '' },
-      round3: { score: 0, prompts: 0, notes: '' },
-      totalScore: 0,
-      totalPrompts: 0,
-      updatedAt: new Date().toISOString()
-    }));
-    writeLeaderboardFile(resetTeams);
-    broadcastLeaderboardUpdate();
-    const result = computeLeaderboard(resetTeams);
-    res.json({ ok: true, message: 'Leaderboard scores reset to zero.', ...result });
-  } catch (err) {
-    console.error('Error resetting leaderboard:', err);
-    res.status(500).json({ ok: false, error: 'Failed to reset leaderboard data.' });
-  }
-});
-
-// POST /api/leaderboard/seed-sample — re-seed demo scores
-app.post('/api/leaderboard/seed-sample', (req, res) => {
-  try {
-    delete require.cache[require.resolve('./data/generate_teams.js')];
-    require('./data/generate_teams.js');
-    const fresh = readLeaderboardFile();
-    broadcastLeaderboardUpdate();
-    const result = computeLeaderboard(fresh);
-    res.json({ ok: true, message: 'Sample scores reloaded successfully.', ...result });
-  } catch (err) {
-    console.error('Error seeding sample scores:', err);
-    res.status(500).json({ ok: false, error: 'Failed to seed sample scores.' });
-  }
-});
-
-// Contact form endpoint — no DB, just validates and echoes success.
-app.post('/api/contact', (req, res) => {
-  const { name, email, subject, message } = req.body;
-
-  if (!name || !email || !message) {
-    return res.status(400).json({ ok: false, error: 'Name, email and message are required.' });
-  }
-
-  console.log('New contact submission:', { name, email, subject, message });
-
-  return res.json({ ok: true, message: 'Message received! We typically respond within 1-2 business days.' });
-});
-
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => {
+// Default to 127.0.0.1 for local development security (SEC-09)
+const HOST = process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+
+app.listen(PORT, HOST, () => {
   const localIp = getLocalIp();
   console.log(`====================================================`);
-  console.log(`🚀 AWS SBG Vibeathon Server Running!`);
-  console.log(`💻 Local Machine:       http://localhost:${PORT}/leaderboard.html`);
-  console.log(`📱 Other Devices/Wi-Fi: http://${localIp}:${PORT}/leaderboard.html`);
+  console.log(`🚀 AWS SBG Server Running (Hardened & Protected)`);
+  console.log(`💻 Local Machine:       http://${HOST}:${PORT}`);
+  if (HOST === '0.0.0.0') {
+    console.log(`📱 Other Devices/Wi-Fi: http://${localIp}:${PORT}`);
+  }
   console.log(`====================================================`);
-});
+});
